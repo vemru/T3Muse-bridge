@@ -1,0 +1,5 @@
+id: "custom.fedora-mcp"
+title: "Laptop public page reader"
+description: "Laptop public page reader over authenticated MCP."
+include_in_prompt: false
+require_auth: true

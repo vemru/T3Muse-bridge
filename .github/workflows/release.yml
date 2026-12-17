@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release (${{ github.ref_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment:
+      name: release
+    permissions:
+      contents: write # create/update the GitHub release
+      id-token: write # provenance attestation (public repositories)
+      attestations: write
+    steps:
+      - name: Check out (full history for tag ancestry)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify tag, versions, changelog, and default-branch ancestry
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          tag="${TAG_NAME#v}"
+          pkg="$(node -p 'require("./package.json").version')"
+          ver="$(tr -d ' \t\r' < VERSION | head -n 1 | sed 's/^v//')"
+          if [ "$ver" != "$pkg" ]; then
+            echo "VERSION ($ver) != package.json ($pkg)"
+            exit 1
+          fi
+          if [ "$tag" != "$pkg" ]; then
+            echo "tag ($TAG_NAME) != package.json ($pkg)"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "${TAG_NAME}^{commit}")"
+          if ! git rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+            echo "origin/${DEFAULT_BRANCH} is missing; checkout must fetch all branches"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$tag_commit" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+            echo "tag commit $tag_commit is not on ${DEFAULT_BRANCH}; release refused"
+            exit 1
+          fi
+          if ! grep -Fq "## [${tag}]" CHANGELOG.md; then
+            echo "CHANGELOG.md has no ## [${tag}] entry"
+            exit 1
+          fi
+          echo "release metadata ok: ${TAG_NAME} -> ${tag_commit}"
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Verify npm registry signatures and attestations
+        run: npm audit signatures
+      - name: Audit all dependencies (runtime and development)
+        run: npm audit --audit-level=high
+      - name: Repository gate (typecheck, lint, tests, audit, secret scan)
+        run: bash scripts/check.sh
+      - name: Packaged artifact smoke test
+        run: bash scripts/package-smoke.sh
+      - name: Generate CycloneDX SBOM
+        run: npm sbom --omit=dev --sbom-format=cyclonedx > sbom.cdx.json
+      - name: Pack tarball and checksums
+        run: |
+          set -euo pipefail
+          rm -f ./*.tgz
+          npm pack
+          sha256sum ./*.tgz sbom.cdx.json > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance (public repositories only)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ./*.tgz
+            ./SHA256SUMS
+            ./sbom.cdx.json
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: |
+            ./*.tgz
+            SHA256SUMS
+            sbom.cdx.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./*.tgz SHA256SUMS sbom.cdx.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.tgz SHA256SUMS sbom.cdx.json \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          fi

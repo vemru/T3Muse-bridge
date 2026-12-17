@@ -1,0 +1,22 @@
+[Unit]
+Description=Muse power helper (fixed RTC and power operations)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /usr/local/libexec/muse-power-helper.js
+User=root
+Group=@BRIDGE_USER@
+UMask=0077
+RuntimeDirectory=muse-power
+RuntimeDirectoryMode=0750
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

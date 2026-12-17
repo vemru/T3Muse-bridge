@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  push:
+    branches: [main, release-prep]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    name: gate (ubuntu-24.04 / node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Verify npm registry signatures and attestations
+        run: npm audit signatures
+      - name: Audit all dependencies (runtime and development)
+        run: npm audit --audit-level=high
+      - name: Repository gate (typecheck, lint, tests, audit, secret scan)
+        run: bash scripts/check.sh
+      - name: Packaged artifact smoke test
+        run: bash scripts/package-smoke.sh
+
+  platform:
+    name: platform (${{ matrix.os }} / node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        node: [22, 24, 26]
+        include:
+          - os: macos-latest
+            node: 22
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install dependencies
+        shell: bash
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        shell: bash
+        run: npm run typecheck
+      - name: Lint
+        shell: bash
+        run: npm run lint
+      - name: Build and test (coverage thresholds enforced)
+        shell: bash
+        run: npm test
+      - name: Windows token ACL fixture (private .local, ephemeral rotate, token.json ACL)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path '.local' | Out-Null
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $fixtureAcl = Get-Acl -LiteralPath '.local'
+          $fixtureAcl.SetAccessRuleProtection($true, $false)
+          $fixtureRule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+          $fixtureAcl.SetAccessRule($fixtureRule)
+          Set-Acl -LiteralPath '.local' -AclObject $fixtureAcl
+          node dist/index.js rotate
+          $tokenAcl = Get-Acl -LiteralPath '.local/token.json'
+          $rules = $tokenAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+          if ($rules.Count -ne 1) { throw 'token.json ACL must have exactly one rule' }
+          $rule = $rules[0]
+          if ($rule.IdentityReference.Value -ne $sid.Value) { throw 'token.json ACL rule is not the current user SID' }
+          if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { throw 'token.json ACL does not grant the current user full control' }
+          if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { throw 'token.json ACL rule is not an allow rule' }
+      - name: Install Chromium (macOS doctor/runtime)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: npx playwright install chromium
+      - name: macOS doctor/runtime (node start, doctor, stop)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PORT: "3100"
+        run: |
+          set -euo pipefail
+          node dist/index.js &
+          server_pid=$!
+          cleanup() { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/health" || true)
+            if [ "$code" = "401" ]; then break; fi
+            if [ "$attempt" = "30" ]; then exit 1; fi
+            sleep 1
+          done
+          node dist/index.js doctor
+
+  floor:
+    name: node floor (22.23.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node 22.23.0 (engines floor)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.0
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck, build and test on the floor
+        run: |
+          npm run typecheck
+          npm test
+
+  python:
+    name: connectors (python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Byte-compile connector clients
+        run: python3 -m py_compile muse-connectors/*/bin/client.py
+      - name: Connector contract tests
+        run: python3 tests/connectors.py
+
+  workflow-lint:
+    name: workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint (checksum-pinned)
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          set -euo pipefail
+          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -fsSLO "${base}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "${base}/actionlint_${ACTIONLINT_VERSION}_checksums.txt"
+          grep "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz\$" \
+            "actionlint_${ACTIONLINT_VERSION}_checksums.txt" | sha256sum --check
+          tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
+          ./actionlint -color
+      - name: Shell syntax and lint
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script" || exit 1
+          done
+          shellcheck --severity=warning scripts/*.sh
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [gate, platform, floor, python, workflow-lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required CI job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")'

@@ -1,0 +1,65 @@
+{
+  "name": "t3muse-bridge",
+  "version": "0.1.0",
+  "description": "Read allowed public pages from Muse through a local, authenticated MCP bridge.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "doctor": "node dist/index.js doctor",
+    "rotate": "node dist/index.js rotate",
+    "revoke": "node dist/index.js revoke",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "npm run build && node --experimental-test-coverage --test-coverage-include=\"dist/*.js\" --test-coverage-lines=70 --test-coverage-functions=65 --test \"tests/*.test.mjs\"",
+    "check": "bash scripts/check.sh",
+    "audit": "npm audit --omit=dev"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vemru/T3Muse-bridge.git"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.5.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "playwright": "1.66.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "author": "Vamshi Rudra",
+  "bugs": {
+    "url": "https://github.com/vemru/T3Muse-bridge/issues"
+  },
+  "homepage": "https://github.com/vemru/T3Muse-bridge#readme",
+  "keywords": [
+    "muse",
+    "mcp",
+    "playwright"
+  ],
+  "engines": {
+    "node": ">=22.23.0"
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "muse-connectors/*/bin/client.py",
+    "assets",
+    "SECURITY.md",
+    "VERSION",
+    "CHANGELOG.md",
+    "docs",
+    "muse-connectors/*/connector.yaml",
+    "muse-connectors/*/CONNECTOR.md",
+    "muse-connectors/README.md"
+  ]
+}

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+.env.local
+*.log
+.chrome-profile/
+.playwright-mcp/
+
+.local/
+.env.*
+!.env.example
+coverage/
+__pycache__/
+*.tgz
+private-words.txt

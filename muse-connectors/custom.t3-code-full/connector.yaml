@@ -1,0 +1,5 @@
+id: "custom.t3-code-full"
+title: "T3 Code full access"
+description: "T3 Code tools over authenticated MCP with full runtime access and no approval prompts."
+include_in_prompt: false
+require_auth: true

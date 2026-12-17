@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security reporting
+    url: https://github.com/vemru/T3Muse-bridge/security/advisories/new
+    about: Report a vulnerability privately instead of opening a public issue.

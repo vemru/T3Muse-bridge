@@ -1,0 +1,5 @@
+id: "custom.t3-code-fedora-key"
+title: "T3 Code tools"
+description: "T3 Code tools over authenticated MCP: normal runtime mode, explicit approval for risky actions."
+include_in_prompt: false
+require_auth: true
