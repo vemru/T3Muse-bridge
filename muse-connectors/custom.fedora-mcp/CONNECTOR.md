@@ -17,10 +17,14 @@ also takes `confirm`: `POWEROFF` with `when`, or `POWEROFF-NOWAKE` to stay off.
 
 ## Optional laptop power
 
-`MUSE_POWER_KEY` is off by default. Generate one with `npm run power-token` on
-the laptop, set the same value as `POWER_TOKEN` in the bridge `.env`, and paste
-it into this connector's environment. The connector sends it as `x-power-key`
-only on the four mutating power tools, so the model never sees it.
+On the laptop, use Linux with systemd, Node at `/usr/bin/node`, `rtcwake` and a working RTC wake alarm.
+
+1. After building the bridge, run `sudo scripts/install-power-helper.sh` from the checkout. This installs a root service and arms then clears a test alarm. It can replace an existing alarm.
+2. In a private terminal, run `node dist/index.js power-token`. It prints the key once. Set it as `POWER_TOKEN` in the laptop’s `.env`, set `POWER_TOOLS_ENABLED=true` and restart the bridge.
+3. Set the same value as `MUSE_POWER_KEY` in a dedicated Muse connector environment. Preserve `x-power-key` through the proxy. Only the four operations that change power state need this extra header.
+
+Wake times must be 2 minutes to 14 days ahead. Sleep defaults to the next 07:00. Inputs use laptop local time and displayed timestamps use Asia/Kolkata.
+To remove the helper, disable power tools, restart the bridge and run `sudo scripts/install-power-helper.sh --uninstall`. This also clears the alarm.
 
 Do not set `MUSE_POWER_KEY` in a session that reads untrusted pages. A session
 that both reads arbitrary pages and can power off the laptop lets page text ask
