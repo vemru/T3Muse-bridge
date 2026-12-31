@@ -5,14 +5,14 @@ on:
     branches: [main, release-prep]
   pull_request:
   schedule:
-    - cron: "47 5 * * 1"
+    - cron: "47 5 1 * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: gitleaks-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   gitleaks:

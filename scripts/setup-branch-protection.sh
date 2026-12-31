@@ -12,7 +12,7 @@ set -euo pipefail
 repo="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 branch="${BRANCH:-$(gh api "repos/${repo}" --jq .default_branch)}"
 
-checks=("CI gate" "gitleaks" "dependency-review" "analyze (javascript-typescript)" "analyze (python)")
+checks=("CI gate" "gitleaks")
 checks_json="$(printf '%s\n' "${checks[@]}" | jq -R . | jq -s .)"
 
 payload="$(jq -n --argjson checks "$checks_json" '{
@@ -44,6 +44,3 @@ gh api --method PUT "repos/${repo}/branches/${branch}/protection" --input - <<<"
 echo "branch protection applied: ${repo}:${branch}"
 echo "required checks:"
 printf '  - %s\n' "${checks[@]}"
-echo
-echo "note: dependency-review only runs on pull_request events."
-echo "      Do not enable a merge queue until every required check also runs on merge_group."

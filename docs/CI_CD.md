@@ -8,68 +8,57 @@ pass; a release is a tag on a commit that already passed those checks.
 
 - Pull requests run with `pull_request`, never `pull_request_target`. Fork code
   never receives repository secrets or a write token.
-- Every action is pinned to a commit SHA. Dependabot updates the pins weekly.
+- Every action is pinned to a commit SHA. Dependabot updates the pins monthly.
 - Workflows default to `contents: read`; only the release job gets `contents:
   write`, and only after the `release` environment gate.
 - Checkout uses `persist-credentials: false`, so build steps cannot push with the
   workflow token.
-- Node 22/24/26 run on Linux and Windows, Node 22 on macOS, and a separate
-  job pins the exact `engines` floor (`22.23.0`). Python connectors run on
-  3.11 and 3.13. Windows uses named pipes for power client tests and skips
-  the HTTP power suite, which requires a Unix socket. On Windows the platform
-  job creates a fresh private `.local` fixture (current-user SID, `(OI)(CI)F`,
-  inheritance disabled) before rotating an ephemeral test token, then verifies
-  the actual `.local/token.json` ACL; on macOS it installs Chromium, runs
-  `node dist/index.js` directly and runs doctor. These are CI-runner fixture
-  checks, not runtime ACL behaviour or desktop installs.
+- On pull requests, Linux runs `gate` (including `actionlint`, `bash -n` and `shellcheck`) and `compat` (Node `22.23.0` floor, Node 24, Node 26 and Python 3.11/3.13). Cross-OS `platform` checks (Windows Node 22 and macOS Node 22 with cached Playwright Chromium) run on default-branch pushes, `merge_group`, `workflow_dispatch` (unless `full_matrix=false`) and pull requests labelled `full-matrix`. Windows uses named pipes for power client tests and skips the HTTP power suite, which requires a Unix socket. On Windows the platform job creates a fresh private `.local` fixture (current-user SID, `(OI)(CI)F`, inheritance disabled) before rotating an ephemeral test token, then verifies the actual `.local/token.json` ACL; on macOS it installs Chromium, runs `node dist/index.js` directly and runs doctor. These are CI-runner fixture checks, not runtime ACL behaviour or desktop installs.
 - The local gate and CI run the same script: `scripts/check.sh`.
 - `push` triggers list `main` and `release-prep`; update them if the repository's
-  default branch changes.
+  default branch changes. CodeQL runs on default-branch code-path pushes, weekly
+  schedule and manual dispatch (without redundant `npm ci && npm run build` under
+  `build-mode: none`). Dependency review runs on pull requests touching
+  `package.json`, `package-lock.json` or its workflow file. Gitleaks runs on
+  pull requests, default-branch pushes and a monthly schedule.
 
 ## Pipeline map
 
 ```mermaid
 flowchart LR
   PR[Pull request] --> CI[CI]
-  CI --> G[gate: check.sh + package smoke]
-  CI --> P[platform matrix: Linux / Windows / macOS]
-  CI --> F[Node floor 22.23.0]
-  CI --> PY[Python connectors 3.11 / 3.13]
-  CI --> WL[actionlint + shellcheck]
+  CI --> G[gate: check.sh + package smoke + actionlint + shellcheck]
+  CI --> C[compat: Node 22.23 / 24 / 26 + Python 3.11 / 3.13]
+  CI --> P["platform (push / merge_group / full-matrix label): Windows / macOS"]
   G --> AGG[CI gate]
+  C --> AGG
   P --> AGG
-  F --> AGG
-  PY --> AGG
-  WL --> AGG
-  PR --> DR[dependency-review]
+  PR --> DR["dependency-review (lockfile paths)"]
   PR --> GL[gitleaks full history]
-  PR --> CQ[CodeQL JS/TS + Python]
   AGG --> M[Merge to default branch]
-  DR --> M
   GL --> M
-  CQ --> M
+  M --> CQ["CodeQL JS/TS + Python (push / weekly)"]
   M --> T[Tag vX.Y.Z]
   T --> R[Release: verify, gate, smoke, SBOM, checksums, publish]
 ```
 
 ## Workflows and what they block
 
-| Workflow                | Job / check                                           | Blocks                                                                                                                                                                                              |
-| ----------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`                | `gate (ubuntu-24.04 / node 22)`                       | Typecheck, Biome, Node tests with coverage floors, Python connectors, `npm audit` (runtime + dev), registry signatures/attestations, secret scan, VERSION parity, LF check, packaged-artifact smoke |
-| `ci.yml`                | `platform (...)`                                      | Node 22/24/26 on Linux and Windows, Node 22 on macOS: typecheck, lint, build, tests; Windows: .local ACL fixture + ephemeral rotate + token.json ACL check; macOS: Chromium + start + doctor        |
-| `ci.yml`                | `node floor (22.23.0)`                                | Typecheck, build, tests on the exact `engines` floor                                                                                                                                                |
-| `ci.yml`                | `connectors (python 3.11/3.13)`                       | Connector byte-compile and contract tests                                                                                                                                                           |
-| `ci.yml`                | `workflow lint`                                       | `actionlint` (checksum-pinned), `bash -n`, `shellcheck`                                                                                                                                             |
-| `ci.yml`                | `CI gate`                                             | Aggregates the five jobs above; this is the required check                                                                                                                                          |
-| `dependency-review.yml` | `dependency-review`                                   | New high/critical vulnerable dependencies in a PR                                                                                                                                                   |
-| `gitleaks.yml`          | `gitleaks`                                            | Secrets in the full git history                                                                                                                                                                     |
-| `codeql.yml`            | `analyze (javascript-typescript)`, `analyze (python)` | Analysis failure or missing private SARIF report                                                                                                                                                    |
-| `release.yml`           | `release (vX.Y.Z)`                                    | Tag/version/changelog mismatch, tag not on the default branch, failed gate, failed package smoke                                                                                                    |
+| Workflow                | Job / check                                                      | Blocks                                                                                                                                                                                                                                     |
+| ----------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ci.yml`                | `gate (ubuntu-24.04 / node 22)`                                  | Typecheck, Biome, Node tests with coverage floors, Python connectors, `npm audit` (runtime + dev), registry signatures/attestations, secret scan, VERSION parity, LF check, packaged-artifact smoke, `actionlint`, `bash -n`, `shellcheck` |
+| `ci.yml`                | `compat (ubuntu-24.04 / node 22.23, 24, 26 + python 3.11, 3.13)` | Typecheck, build and tests on Node `22.23.0` floor, Node 24 and Node 26; Python 3.11/3.13 connector byte-compile and contract tests                                                                                                        |
+| `ci.yml`                | `platform (...)`                                                 | Windows Node 22 (tests + `.local` ACL fixture + rotate + `token.json` ACL) and macOS Node 22 (tests + cached Chromium + start + doctor) on push, `merge_group`, dispatch, or `full-matrix` PR label                                        |
+| `ci.yml`                | `CI gate`                                                        | Requires `gate` and `compat` to succeed, and `platform` to succeed or be skipped; this is a required check                                                                                                                                 |
+| `dependency-review.yml` | `dependency-review`                                              | New high/critical vulnerable dependencies in a PR touching `package.json`, `package-lock.json` or its workflow file                                                                                                                        |
+| `gitleaks.yml`          | `gitleaks`                                                       | Secrets in the full git history (PRs, default-branch pushes and monthly schedule)                                                                                                                                                          |
+| `codeql.yml`            | `analyze (javascript-typescript)`, `analyze (python)`            | Analysis failure or missing private SARIF report (default-branch code-path pushes, weekly schedule and manual dispatch)                                                                                                                    |
+| `release.yml`           | `release (vX.Y.Z)`                                               | Tag/version/changelog mismatch, tag not on the default branch, failed gate, failed package smoke                                                                                                                                           |
 
-`CI gate` uses `if: always()` and fails if any dependency job did not succeed.
-That makes a cancelled or skipped matrix leg visible as a red required check
-instead of a silently missing one.
+`CI gate` uses `if: always()` and fails if `gate` or `compat` did not succeed,
+or if `platform` neither succeeded nor was skipped.
+That makes a cancelled or unexpectedly skipped required job visible as a red
+required check instead of a silently missing one.
 
 On private repositories, `codeql.yml` still runs both analyses but sets
 `upload: never` and `upload-database: false` so it does not require Code
@@ -87,9 +76,6 @@ branch (`main` today):
 
 - `CI gate`
 - `gitleaks`
-- `dependency-review`
-- `analyze (javascript-typescript)`
-- `analyze (python)`
 
 It also enables strict up-to-date branches, linear history, conversation
 resolution, admin enforcement, and disables force pushes and branch deletion.

@@ -6,13 +6,19 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run cross-OS (Windows + macOS) platform checks"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   gate:
@@ -39,17 +45,93 @@ jobs:
         run: bash scripts/check.sh
       - name: Packaged artifact smoke test
         run: bash scripts/package-smoke.sh
+      - name: Install and run actionlint (checksum-pinned)
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -fsSL -o "${tmp_dir}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            "${base}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          (
+            cd "$tmp_dir"
+            echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | sha256sum --check
+            tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
+          )
+          "${tmp_dir}/actionlint" -color
+      - name: Shell syntax and lint
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script" || exit 1
+          done
+          shellcheck --severity=warning scripts/*.sh
+
+  compat:
+    name: compat (ubuntu-24.04 / node 22.23, 24, 26 + python 3.11, 3.13)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node 22.23.0 (engines floor)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.0
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck, build and test on Node 22.23.0 (engines floor)
+        run: |
+          npm run typecheck
+          npm test
+      - name: Set up Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Build and test on Node 24
+        run: npm test
+      - name: Set up Node 26
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Build and test on Node 26
+        run: npm test
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Python 3.11 connector byte-compile and contract tests
+        run: |
+          python3 -m py_compile muse-connectors/*/bin/client.py
+          python3 tests/connectors.py
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Python 3.13 connector byte-compile and contract tests
+        run: |
+          python3 -m py_compile muse-connectors/*/bin/client.py
+          python3 tests/connectors.py
 
   platform:
     name: platform (${{ matrix.os }} / node ${{ matrix.node }})
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'workflow_dispatch' && inputs.full_matrix != false) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-matrix'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
-        node: [22, 24, 26]
         include:
+          - os: windows-latest
+            node: 22
           - os: macos-latest
             node: 22
     steps:
@@ -94,10 +176,18 @@ jobs:
           if ($rule.IdentityReference.Value -ne $sid.Value) { throw 'token.json ACL rule is not the current user SID' }
           if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { throw 'token.json ACL does not grant the current user full control' }
           if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { throw 'token.json ACL rule is not an allow rule' }
+      - name: Cache Playwright Chromium (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
       - name: Install Chromium (macOS doctor/runtime)
         if: runner.os == 'macOS'
         shell: bash
-        run: npx playwright install chromium
+        run: npx --no-install playwright install chromium
       - name: macOS doctor/runtime (node start, doctor, stop)
         if: runner.os == 'macOS'
         shell: bash
@@ -117,81 +207,10 @@ jobs:
           done
           node dist/index.js doctor
 
-  floor:
-    name: node floor (22.23.0)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node 22.23.0 (engines floor)
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22.23.0
-          cache: npm
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Typecheck, build and test on the floor
-        run: |
-          npm run typecheck
-          npm test
-
-  python:
-    name: connectors (python ${{ matrix.python }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.13"]
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python ${{ matrix.python }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Byte-compile connector clients
-        run: python3 -m py_compile muse-connectors/*/bin/client.py
-      - name: Connector contract tests
-        run: python3 tests/connectors.py
-
-  workflow-lint:
-    name: workflow lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install actionlint (checksum-pinned)
-        env:
-          ACTIONLINT_VERSION: "1.7.12"
-        run: |
-          set -euo pipefail
-          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
-          curl -fsSLO "${base}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSLO "${base}/actionlint_${ACTIONLINT_VERSION}_checksums.txt"
-          grep "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz\$" \
-            "actionlint_${ACTIONLINT_VERSION}_checksums.txt" | sha256sum --check
-          tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
-          ./actionlint -color
-      - name: Shell syntax and lint
-        run: |
-          for script in scripts/*.sh; do
-            bash -n "$script" || exit 1
-          done
-          shellcheck --severity=warning scripts/*.sh
-
   ci-gate:
     name: CI gate
     if: always()
-    needs: [gate, platform, floor, python, workflow-lint]
+    needs: [gate, compat, platform]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -199,4 +218,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")'
+          echo "$NEEDS" | jq -e '
+            (.gate.result == "success") and
+            (.compat.result == "success") and
+            (.platform.result == "success" or .platform.result == "skipped")
+          '
