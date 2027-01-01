@@ -3,15 +3,25 @@ name: CI
 on:
   push:
     branches: [main, release-prep]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "LICENSE"
   merge_group:
   workflow_dispatch:
     inputs:
-      full_matrix:
-        description: "Run cross-OS (Windows + macOS) platform checks"
+      force_run:
+        description: "Bypass semantic cache and run inner-loop checks"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -21,55 +31,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gate:
-    name: gate (ubuntu-24.04 / node 22)
+  changes:
+    name: changes (semantic selection)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
+    outputs:
+      ts_changed: ${{ steps.sem.outputs.ts_changed }}
+      py_changed: ${{ steps.sem.outputs.py_changed }}
+      scripts_changed: ${{ steps.sem.outputs.scripts_changed }}
+      ts_hash: ${{ steps.sem.outputs.ts_hash }}
+      py_hash: ${{ steps.sem.outputs.py_hash }}
+      scripts_hash: ${{ steps.sem.outputs.scripts_hash }}
+      any_changed: ${{ steps.sem.outputs.any_changed }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Set up Node 22
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Verify npm registry signatures and attestations
-        run: npm audit signatures
-      - name: Audit all dependencies (runtime and development)
-        run: npm audit --audit-level=high
-      - name: Repository gate (typecheck, lint, tests, audit, secret scan)
-        run: bash scripts/check.sh
-      - name: Packaged artifact smoke test
-        run: bash scripts/package-smoke.sh
-      - name: Install and run actionlint (checksum-pinned)
+      - id: sem
+        name: Compute semantic component hashes
         env:
-          ACTIONLINT_VERSION: "1.7.12"
+          FORCE_RUN: ${{ inputs.force_run || false }}
         run: |
-          set -euo pipefail
-          tmp_dir=$(mktemp -d)
-          trap 'rm -rf "$tmp_dir"' EXIT
-          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
-          curl -fsSL -o "${tmp_dir}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
-            "${base}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          (
-            cd "$tmp_dir"
-            echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | sha256sum --check
-            tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
-          )
-          "${tmp_dir}/actionlint" -color
-      - name: Shell syntax and lint
-        run: |
-          for script in scripts/*.sh; do
-            bash -n "$script" || exit 1
-          done
-          shellcheck --severity=warning scripts/*.sh
+          python3 .github/scripts/semantic-select.py \
+            --component "ts=src/**,tests/*.test.mjs,package.json,package-lock.json,tsconfig.json,biome.json,VERSION" \
+            --component "py=muse-connectors/**,tests/connectors.py" \
+            --component "scripts=scripts/**,.github/workflows/**,.github/scripts/**"
 
-  compat:
-    name: compat (ubuntu-24.04 / node 22.23, 24, 26 + python 3.11, 3.13)
+  gate:
+    name: gate (ubuntu-24.04 / node 22)
+    needs: [changes]
+    if: needs.changes.outputs.any_changed == 'true' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -77,140 +70,95 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node 22.23.0 (engines floor)
+
+      - name: Check semantic pass cache
+        id: sempass
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-sempass
+          key: t3muse-sempass-v1-${{ needs.changes.outputs.ts_hash }}-${{ needs.changes.outputs.py_hash }}-${{ needs.changes.outputs.scripts_hash }}
+
+      - name: Set up Node 22
+        if: steps.sempass.outputs.cache-hit != 'true' && (needs.changes.outputs.ts_changed == 'true' || needs.changes.outputs.scripts_changed == 'true' || github.event_name == 'merge_group')
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.23.0
+          node-version: 22
           cache: npm
+
       - name: Install dependencies
+        if: steps.sempass.outputs.cache-hit != 'true' && (needs.changes.outputs.ts_changed == 'true' || needs.changes.outputs.scripts_changed == 'true' || github.event_name == 'merge_group')
         run: npm ci --no-audit --no-fund
-      - name: Typecheck, build and test on Node 22.23.0 (engines floor)
+
+      - name: Audit dependencies (when lockfile or scripts changed)
+        if: steps.sempass.outputs.cache-hit != 'true' && (needs.changes.outputs.ts_changed == 'true' || needs.changes.outputs.scripts_changed == 'true' || github.event_name == 'merge_group')
         run: |
-          npm run typecheck
-          npm test
-      - name: Set up Node 24
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - name: Build and test on Node 24
-        run: npm test
-      - name: Set up Node 26
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26
-      - name: Build and test on Node 26
-        run: npm test
-      - name: Set up Python 3.11
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-      - name: Python 3.11 connector byte-compile and contract tests
-        run: |
-          python3 -m py_compile muse-connectors/*/bin/client.py
-          python3 tests/connectors.py
-      - name: Set up Python 3.13
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Python 3.13 connector byte-compile and contract tests
+          npm audit signatures
+          npm audit --audit-level=high
+
+      - name: Repository gate (typecheck, lint, tests, secret scan)
+        if: steps.sempass.outputs.cache-hit != 'true' && (needs.changes.outputs.ts_changed == 'true' || needs.changes.outputs.scripts_changed == 'true' || github.event_name == 'merge_group')
+        run: bash scripts/check.sh
+
+      - name: Python connector tests (when only connectors changed)
+        if: steps.sempass.outputs.cache-hit != 'true' && needs.changes.outputs.py_changed == 'true' && needs.changes.outputs.ts_changed != 'true' && needs.changes.outputs.scripts_changed != 'true'
         run: |
           python3 -m py_compile muse-connectors/*/bin/client.py
           python3 tests/connectors.py
 
-  platform:
-    name: platform (${{ matrix.os }} / node ${{ matrix.node }})
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'merge_group' ||
-      (github.event_name == 'workflow_dispatch' && inputs.full_matrix != false) ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-matrix'))
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            node: 22
-          - os: macos-latest
-            node: 22
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node ${{ matrix.node }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - name: Install dependencies
-        shell: bash
-        run: npm ci --no-audit --no-fund
-      - name: Typecheck
-        shell: bash
-        run: npm run typecheck
-      - name: Lint
-        shell: bash
-        run: npm run lint
-      - name: Build and test (coverage thresholds enforced)
-        shell: bash
-        run: npm test
-      - name: Windows token ACL fixture (private .local, ephemeral rotate, token.json ACL)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path '.local' | Out-Null
-          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-          $fixtureAcl = Get-Acl -LiteralPath '.local'
-          $fixtureAcl.SetAccessRuleProtection($true, $false)
-          $fixtureRule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-          $fixtureAcl.SetAccessRule($fixtureRule)
-          Set-Acl -LiteralPath '.local' -AclObject $fixtureAcl
-          node dist/index.js rotate
-          $tokenAcl = Get-Acl -LiteralPath '.local/token.json'
-          $rules = $tokenAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-          if ($rules.Count -ne 1) { throw 'token.json ACL must have exactly one rule' }
-          $rule = $rules[0]
-          if ($rule.IdentityReference.Value -ne $sid.Value) { throw 'token.json ACL rule is not the current user SID' }
-          if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { throw 'token.json ACL does not grant the current user full control' }
-          if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { throw 'token.json ACL rule is not an allow rule' }
-      - name: Cache Playwright Chromium (macOS)
-        if: runner.os == 'macOS'
+      - name: Packaged artifact smoke test
+        if: steps.sempass.outputs.cache-hit != 'true' && (needs.changes.outputs.ts_changed == 'true' || needs.changes.outputs.scripts_changed == 'true' || github.event_name == 'merge_group')
+        run: bash scripts/package-smoke.sh
+
+      - name: Cache actionlint binary
+        if: steps.sempass.outputs.cache-hit != 'true' && needs.changes.outputs.scripts_changed == 'true'
+        id: actionlint-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/Library/Caches/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-
-      - name: Install Chromium (macOS doctor/runtime)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: npx --no-install playwright install chromium
-      - name: macOS doctor/runtime (node start, doctor, stop)
-        if: runner.os == 'macOS'
-        shell: bash
+          path: ${{ runner.temp }}/actionlint-bin
+          key: actionlint-1.7.12-${{ runner.arch }}
+
+      - name: Install and run actionlint (checksum-pinned)
+        if: steps.sempass.outputs.cache-hit != 'true' && needs.changes.outputs.scripts_changed == 'true'
         env:
-          PORT: "3100"
+          ACTIONLINT_VERSION: "1.7.12"
+          TOOL_DIR: ${{ runner.temp }}/actionlint-bin
         run: |
           set -euo pipefail
-          node dist/index.js &
-          server_pid=$!
-          cleanup() { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; }
-          trap cleanup EXIT
-          for attempt in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/health" || true)
-            if [ "$code" = "401" ]; then break; fi
-            if [ "$attempt" = "30" ]; then exit 1; fi
-            sleep 1
+          mkdir -p "$TOOL_DIR"
+          if [[ ! -x "$TOOL_DIR/actionlint" ]]; then
+            tmp_dir=$(mktemp -d)
+            trap 'rm -rf "$tmp_dir"' EXIT
+            base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+            curl -fsSL -o "${tmp_dir}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+              "${base}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+            (
+              cd "$tmp_dir"
+              echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | sha256sum --check
+              tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
+            )
+            mv "${tmp_dir}/actionlint" "$TOOL_DIR/actionlint"
+            chmod +x "$TOOL_DIR/actionlint"
+          fi
+          "$TOOL_DIR/actionlint" -color
+
+      - name: Shell syntax and lint
+        if: steps.sempass.outputs.cache-hit != 'true' && needs.changes.outputs.scripts_changed == 'true'
+        run: |
+          for script in scripts/*.sh .github/scripts/*.sh; do
+            bash -n "$script" || exit 1
           done
-          node dist/index.js doctor
+          shellcheck --severity=warning scripts/*.sh
+
+      - name: Record semantic pass marker
+        if: steps.sempass.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .ci-sempass
+          echo "passed" > .ci-sempass/ok
 
   ci-gate:
     name: CI gate
     if: always()
-    needs: [gate, compat, platform]
+    needs: [changes, gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -219,7 +167,6 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -e '
-            (.gate.result == "success") and
-            (.compat.result == "success") and
-            (.platform.result == "success" or .platform.result == "skipped")
+            (.changes.result == "success") and
+            (.gate.result == "success" or .gate.result == "skipped")
           '

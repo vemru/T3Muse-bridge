@@ -56,6 +56,13 @@ npm run doctor         # preflight checks
    behaviour, ports, or env vars change.
 6. Verify before claiming done: run `scripts/check.sh` / `npm test` and
    report exit codes. Do not access ignored files or git history unless asked.
+7. **Testing & CI discipline (strict):** Do not add tautological, duplicate,
+   mock-echo, or prose-grep tests. Only add a test for a real bug regression,
+   security/policy invariant, or nontrivial branching logic not already covered.
+   Keep unit tests fast and deterministic (no tight `setTimeout` races, no
+   hardcoded ports, no live network). Fix or delete flaky tests immediately.
+   Keep slow multi-version and cross-OS checks in `.github/workflows/outer-loop.yml`;
+   comment/docs-only changes must not trigger fresh CI test runs.
 
 ## Layout
 

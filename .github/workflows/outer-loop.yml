@@ -1,0 +1,190 @@
+name: Outer Loop
+
+on:
+  schedule:
+    # Nightly (public repo): 03:35 UTC
+    - cron: "35 3 * * *"
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: outer-loop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compat:
+    name: compat (ubuntu-24.04 / node 22.23, 24, 26 + python 3.11, 3.13)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-matrix'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node 22.23.0 (engines floor)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.0
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck, build and test on Node 22.23.0 (engines floor)
+        run: |
+          npm run typecheck
+          npm test
+      - name: Set up Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Build and test on Node 24
+        run: npm test
+      - name: Set up Node 26
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Build and test on Node 26
+        run: npm test
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Python 3.11 connector byte-compile and contract tests
+        run: |
+          python3 -m py_compile muse-connectors/*/bin/client.py
+          python3 tests/connectors.py
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Python 3.13 connector byte-compile and contract tests
+        run: |
+          python3 -m py_compile muse-connectors/*/bin/client.py
+          python3 tests/connectors.py
+
+  platform:
+    name: platform (${{ matrix.os }} / node ${{ matrix.node }})
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-matrix'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            node: 22
+          - os: macos-latest
+            node: 22
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install dependencies
+        shell: bash
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        shell: bash
+        run: npm run typecheck
+      - name: Lint
+        shell: bash
+        run: npm run lint
+      - name: Build and test (coverage thresholds enforced)
+        shell: bash
+        run: npm test
+      - name: Windows token ACL fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path '.local' | Out-Null
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $fixtureAcl = Get-Acl -LiteralPath '.local'
+          $fixtureAcl.SetAccessRuleProtection($true, $false)
+          $fixtureRule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+          $fixtureAcl.SetAccessRule($fixtureRule)
+          Set-Acl -LiteralPath '.local' -AclObject $fixtureAcl
+          node dist/index.js rotate
+          $tokenAcl = Get-Acl -LiteralPath '.local/token.json'
+          $rules = $tokenAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+          if ($rules.Count -ne 1) { throw 'token.json ACL must have exactly one rule' }
+          $rule = $rules[0]
+          if ($rule.IdentityReference.Value -ne $sid.Value) { throw 'token.json ACL rule is not the current user SID' }
+          if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { throw 'token.json ACL does not grant the current user full control' }
+          if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { throw 'token.json ACL rule is not an allow rule' }
+      - name: Cache Playwright Chromium (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+      - name: Install Chromium (macOS doctor/runtime)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: npx --no-install playwright install chromium
+      - name: macOS doctor/runtime (node start, doctor, stop)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PORT: "3100"
+        run: |
+          set -euo pipefail
+          node dist/index.js &
+          server_pid=$!
+          cleanup() { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/health" || true)
+            if [ "$code" = "401" ]; then break; fi
+            if [ "$attempt" = "30" ]; then exit 1; fi
+            sleep 1
+          done
+          node dist/index.js doctor
+
+  triage-and-alert:
+    name: Alert & Agent Triage
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: [compat, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update deduplicated alert issue
+        id: alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ (needs.compat.result == 'success' && needs.platform.result == 'success') && 'success' || 'failure' }}
+        run: |
+          python3 .github/scripts/outer-loop-triage.py \
+            --status "$STATUS" \
+            --workflow "Outer Loop" \
+            --failed-jobs "compat=${{ needs.compat.result }}, platform=${{ needs.platform.result }}"
+      - name: Dispatch autofix agent (when API secret is configured)
+        if: needs.compat.result != 'success' || needs.platform.result != 'success'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.alert.outputs.issue_number }}
+          WORKFLOW_NAME: Outer Loop
+          AUTOFIX_TEST_CMD: bash scripts/check.sh
+        run: bash .github/scripts/outer-loop-autofix.sh

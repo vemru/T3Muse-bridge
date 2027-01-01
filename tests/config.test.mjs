@@ -64,13 +64,10 @@ after(() => {
 });
 
 describe("config.parseConfig PORT", () => {
-  test("defaults: PORT is the documented 3000 and a number", () => {
+  test("defaults: missing or undefined PORT is 3000", () => {
     const cfg = parseConfig({});
     assert.equal(typeof cfg.PORT, "number");
     assert.equal(cfg.PORT, 3000);
-  });
-
-  test("undefined PORT falls back to the default", () => {
     assert.equal(parseConfig({ PORT: undefined }).PORT, 3000);
   });
 
